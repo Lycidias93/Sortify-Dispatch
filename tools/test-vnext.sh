@@ -202,6 +202,7 @@ echo 'reserved_prefix_reject=PASS'
 bash "$ROOT/tools/test-notifications-remote-retention.sh"
 bash "$ROOT/tools/test-protected-retention.sh"
 bash "$ROOT/tools/test-sort-single-pass-performance.sh"
+PYTHONDONTWRITEBYTECODE=1 python3 "$ROOT/tools/test-dispatcher-marker-v2.py"
 
 cat > "$TMP/runtime/requests/action-failure.json" <<'JSON'
 {"dry_run":false}

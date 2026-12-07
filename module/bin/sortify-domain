@@ -231,20 +231,130 @@ require_dispatcher_if_needed() {
     return 0
 }
 
-dispatcher_sortify_contract_released() {
-    file="$1"; normalize_config
-    [ -f "$file" ] || return 1
-    sha="$(file_sha256 "$file" 2>/dev/null || true)"; size="$(file_size_bytes "$file" 2>/dev/null || true)"
-    [ -n "$sha" ] && [ -n "$size" ] || return 1
-    marker="$PIDD_SORTIFY_RELEASE_DIR/$sha.env"; [ -f "$marker" ] || return 1
-    released="$(marker_clean_value "$(marker_field "$marker" released)")"
-    authority="$(marker_clean_value "$(marker_field "$marker" authority)")"
-    marker_sha="$(marker_clean_value "$(marker_field "$marker" sha256)")"
-    marker_size="$(marker_clean_value "$(marker_field "$marker" size)")"
-    policy="$(marker_clean_value "$(marker_field "$marker" policy)")"
-    pending="$(marker_clean_value "$(marker_field "$marker" pending_targets)")"
-    [ "$released" = "yes" ] && [ "$authority" = "dispatcher" ] && [ "$marker_sha" = "$sha" ] && [ "$marker_size" = "$size" ] && [ "$policy" = "$PIDD_SORTIFY_REQUIRED_POLICY" ] && [ -z "$pending" ]
+# SDD_SORTIFY_RELEASE_V2: portable data-only marker contract.
+sdd_marker_hex(){ case "$1" in ''|*[!0-9a-f]*) return 1;; esac; [ "${#1}" -eq 64 ]; }
+sdd_marker_name(){
+    case "$1" in ''|.|..|*/*|*\\*|*'|'*|*[[:cntrl:]]*) return 1;; esac
+    [ "$(printf '%s' "$1" | wc -c | tr -d ' ')" -le 255 ]
 }
+sdd_marker_norm()(
+    set -f; LC_ALL=C; export LC_ALL
+    words=$(printf '%s' "$1" | tr ',' ' ') || return 1
+    set -- $words
+    [ "$#" -gt 0 ] && [ "$#" -le 64 ] || return 1
+    for word do
+        case "$word" in ''|*[!a-z0-9_]*) return 1;; esac
+        [ "${#word}" -le 32 ] || return 1
+    done
+    printf '%s\n' "$@" | sort -u | tr '\n' ',' | sed 's/,$//'
+)
+sdd_marker_route()(
+    sdd_marker_name "$1" || return 1
+    n=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+    case "$n" in
+      target-*__*) p=${n#target-}; p=${p%%__*}; case "$p" in ''|*[!a-z0-9_]*) return 1;; esac ;;
+      targets-*__*) p=${n#targets-}; p=${p%%__*}; case "$p" in ''|-*|*-|*--*|*[!a-z0-9_-]*) return 1;; esac ;;
+      *) return 1;;
+    esac
+    sdd_marker_norm "$(printf '%s' "$p" | tr '-' ' ')"
+)
+sdd_marker_hash()(
+    if command -v sha256sum >/dev/null 2>&1; then h=$(sha256sum) || return 1; else h=$(toybox sha256sum) || return 1; fi
+    h=${h%% *}; sdd_marker_hex "$h" || return 1
+    printf '%s' "$h"
+)
+sdd_marker_key(){
+    sdd_marker_hex "$2" && [ "$(sdd_marker_route "$1")" = "$3" ] && [ -n "$3" ] || return 1
+    printf '%s\n' SDD_SORTIFY_RELEASE_V2 "$1" "$2" "$3" | sdd_marker_hash
+}
+sdd_marker_semantic(){ printf '%s' "$1" | sed -E 's/(.*) \([1-9][0-9]*\)(\.[^/]+)$/\1\2/'; }
+sdd_marker_body()(
+    name=$1; digest=$2; bytes=$3; targets=$4; remote=$5; outcome=$6
+    sdd_marker_key "$name" "$digest" "$targets" >/dev/null || return 1
+    sdd_marker_name "$remote" && [ "$(sdd_marker_route "$remote")" = "$targets" ] || return 1
+    case "$bytes" in ''|*[!0-9]*) return 1;; esac
+    case "$outcome" in
+      PASS_EXACT) [ "$name" = "$remote" ] || return 1;;
+      PASS_ALIAS_REUSED) [ "$name" != "$remote" ] && [ "$(sdd_marker_semantic "$name")" = "$(sdd_marker_semantic "$remote")" ] || return 1;;
+      *) return 1;;
+    esac
+    printf '%s\n' 'schema=SDD_SORTIFY_RELEASE_V2' 'released=yes' 'authority=dispatcher' 'policy=v4115' \
+      "filename=$name" "sha256=$digest" "size=$bytes" "targets=$targets" "done_targets=$targets" \
+      'pending_targets=' "remote_name=$remote" "identity_outcome=$outcome" 'remote_sha_verified=yes'
+)
+sdd_marker_private_dir(){ [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%a:%u' "$1")" = "700:$(id -u)" ]; }
+sdd_marker_valid()(
+    marker=$1; shift
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(stat -c '%a:%u' "$marker")" = "600:$(id -u)" ] || return 1
+    size=$(wc -c < "$marker" | tr -d ' ') || return 1
+    [ "$size" -gt 0 ] && [ "$size" -le 4096 ] || return 1
+    remote=$(sed -n 's/^remote_name=//p' "$marker") || return 1
+    outcome=$(sed -n 's/^identity_outcome=//p' "$marker") || return 1
+    body=$(sdd_marker_body "$@" "$remote" "$outcome") || return 1
+    expected=$(printf '%s\n' "$body" | sdd_marker_hash) || return 1
+    actual=$(sdd_marker_hash < "$marker") || return 1
+    [ "$actual" = "$expected" ]
+)
+
+# Legacy compatibility is exact-name + exact-target only, never digest-only.
+sdd_legacy_field()(
+    value=$(awk -v key="$2" 'index($0,key "=")==1 {n++; val=substr($0,length(key)+2)} END {if(n!=1)exit 1; print val}' "$1") || return 1
+    case "$value" in \'*\') value=${value#\'}; value=${value%\'};; \"*\") value=${value#\"}; value=${value%\"};; esac
+    case "$value" in *[[:cntrl:]]*) return 1;; esac
+    printf '%s' "$value"
+)
+sdd_legacy_marker_valid()(
+    marker=$1; name=$2; digest=$3; bytes=$4; route=$5
+    [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+    n=$(wc -c < "$marker" | tr -d ' ') || return 1
+    [ "$n" -gt 0 ] && [ "$n" -le 16384 ] || return 1
+    legacy_targets=$(sdd_legacy_field "$marker" targets) || return 1
+    legacy_done=$(sdd_legacy_field "$marker" done_targets) || return 1
+    [ "$(sdd_legacy_field "$marker" released)" = yes ] &&
+    [ "$(sdd_legacy_field "$marker" authority)" = dispatcher ] &&
+    [ "$(sdd_legacy_field "$marker" policy)" = v4115 ] &&
+    [ "$(sdd_legacy_field "$marker" filename)" = "$name" ] &&
+    [ "$(sdd_legacy_field "$marker" sha256)" = "$digest" ] &&
+    [ "$(sdd_legacy_field "$marker" size)" = "$bytes" ] &&
+    [ "$(sdd_marker_norm "$legacy_targets")" = "$route" ] &&
+    [ "$(sdd_marker_norm "$legacy_done")" = "$route" ] || return 1
+    pending=$(sdd_legacy_field "$marker" pending_targets) || return 1
+    [ -z "$pending" ]
+)
+dispatcher_identity_marker_path()(
+    name=$1; digest=$2
+    route=$(sdd_marker_route "$name") || return 1
+    key=$(sdd_marker_key "$name" "$digest" "$route") || return 1
+    v2="$PIDD_SORTIFY_RELEASE_DIR-v2"
+    if [ -e "$v2" ] || [ -L "$v2" ]; then
+        sdd_marker_private_dir "$v2" || return 1
+        printf '%s/%s.env' "$v2" "$key"
+    else
+        [ -d "$PIDD_SORTIFY_RELEASE_DIR" ] && [ ! -L "$PIDD_SORTIFY_RELEASE_DIR" ] || return 1
+        printf '%s/%s.env' "$PIDD_SORTIFY_RELEASE_DIR" "$digest"
+    fi
+)
+dispatcher_sortify_contract_released()(
+    file=$1; normalize_config
+    [ "$PIDD_SORTIFY_REQUIRED_POLICY" = v4115 ] || return 1
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    name=${file##*/}
+    digest=$(sdd_marker_hash < "$file") || return 1
+    bytes=$(file_size_bytes "$file") || return 1
+    route=$(sdd_marker_route "$name") || return 1
+    marker=$(dispatcher_identity_marker_path "$name" "$digest") || return 1
+    v2="$PIDD_SORTIFY_RELEASE_DIR-v2"
+    if [ -e "$v2" ] || [ -L "$v2" ]; then
+        sdd_marker_private_dir "$v2" || return 1
+        [ "$marker" = "$v2/$(sdd_marker_key "$name" "$digest" "$route").env" ] || return 1
+        sdd_marker_valid "$marker" "$name" "$digest" "$bytes" "$route" || return 1
+    else
+        sdd_legacy_marker_valid "$marker" "$name" "$digest" "$bytes" "$route" || return 1
+        [ ! -e "$v2" ] && [ ! -L "$v2" ] || return 1
+    fi
+    [ "$(sdd_marker_hash < "$file")" = "$digest" ] && [ "$(file_size_bytes "$file")" = "$bytes" ] &&
+        [ ! -L "$file" ]
+)
 
 pidd_sortify_contract_released() { dispatcher_sortify_contract_released "$@"; }
 
@@ -252,7 +362,7 @@ dispatcher_sortify_contract_status() {
     file="$1"; normalize_config
     sha="$(file_sha256 "$file" 2>/dev/null || true)"; size="$(file_size_bytes "$file" 2>/dev/null || true)"
     [ -n "$sha" ] || { echo "held:no_sha"; return 0; }
-    marker="$PIDD_SORTIFY_RELEASE_DIR/$sha.env"
+    marker="$(dispatcher_identity_marker_path "${file##*/}" "$sha" 2>/dev/null || true)"
     [ -f "$marker" ] || { echo "held:marker_missing"; return 0; }
     released="$(marker_clean_value "$(marker_field "$marker" released)")"
     authority="$(marker_clean_value "$(marker_field "$marker" authority)")"
@@ -267,7 +377,7 @@ dispatcher_sortify_contract_status() {
     elif [ "$authority" != "dispatcher" ]; then echo "held:authority_mismatch got=$authority";
     elif [ "$marker_sha" != "$sha" ] || [ "$marker_size" != "$size" ]; then echo "held:sha_or_size_mismatch";
     elif [ -n "$pending" ]; then echo "held:pending_targets=$pending";
-    else echo "held:not_released released=$released policy=$policy"; fi
+    else echo "held:identity_evidence_invalid released=$released policy=$policy"; fi
 }
 
 pidd_sortify_contract_status() { dispatcher_sortify_contract_status "$@"; }
@@ -628,7 +738,7 @@ sortify_marker_status() {
     size="$(file_size_bytes "$path" 2>/dev/null || true)"
     echo "sha256=$sha"
     echo "size=$size"
-    marker="$PIDD_SORTIFY_RELEASE_DIR/$sha.env"
+    marker="$(dispatcher_identity_marker_path "$name" "$sha" 2>/dev/null || true)"
     echo "marker_path=$marker"
     if [ -z "$sha" ] || [ -z "$size" ]; then
         echo "marker_exists=unknown"
